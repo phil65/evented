@@ -39,6 +39,12 @@ class WebhookEventSource(EventSource):
     `secret` on public interfaces.
     """
 
+    shutdown_timeout: int = 5
+    """Seconds stopping waits for running requests before cancelling them.
+
+    Without a limit, a client which sent half a request kept the source from stopping.
+    """
+
     def __init__(self, config: WebhookConfig):
         from fastapi import FastAPI, Request
         from fastapi.responses import JSONResponse
@@ -85,7 +91,13 @@ class WebhookEventSource(EventSource):
                 self.config.name,
                 host,
             )
-        cfg = uvicorn.Config(self.app, host=host, port=self.config.port, log_level="error")
+        cfg = uvicorn.Config(
+            self.app,
+            host=host,
+            port=self.config.port,
+            log_level="error",
+            timeout_graceful_shutdown=self.shutdown_timeout,
+        )
         self.server = uvicorn.Server(config=cfg)
         # serve() only returns on shutdown, so run it in the background.
         self._server_task = asyncio.create_task(self._serve(self.server))

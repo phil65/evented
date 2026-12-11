@@ -64,3 +64,22 @@ def test_non_object_json_is_a_client_error() -> None:
         response = client.post("/hook", content=body)
         assert response.status_code == HTTPStatus.BAD_REQUEST, body
     assert source._queue.qsize() == 0
+
+
+async def test_stop_does_not_wait_for_a_stalled_request() -> None:
+    # A client that sent half a request kept __aexit__ waiting until it went away:
+    # uvicorn's graceful shutdown waits for running requests without a time limit.
+    config = WebhookConfig(name="w", port=_free_port(), path="/hook")
+    source = WebhookEventSource(config)
+    source.shutdown_timeout = 1
+    await source.__aenter__()
+    _reader, writer = await asyncio.open_connection("127.0.0.1", config.port)
+    headers = b"POST /hook HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n"
+    writer.write(headers + b'{"a":')
+    await writer.drain()
+    await asyncio.sleep(0.2)  # the request reads its body now
+    try:
+        await asyncio.wait_for(source.__aexit__(None, None, None), 5)
+    finally:
+        writer.close()
+    assert source.server is None
