@@ -27,36 +27,61 @@ class EmailEventSource(EventSource):
     def __init__(self, config: EmailConfig):
         self.config = config
         self._stop_event = asyncio.Event()
-        self._client: aioimaplib.IMAP4_SSL | aioimaplib.IMAP4 | None = None
+        self._client: aioimaplib.IMAP4 | None = None
         # UIDs delivered (or failed) in this session: with mark_seen=False the mails stay
         # UNSEEN on the server, and a mail that can't be processed must not be retried
         # on every poll.
         self._handled_uids: set[str] = set()
+        self._entered = False
+        self._connection_lost = False
+        self._reconnect_needed = False
 
     async def __aenter__(self) -> Self:
         """Connect to email server with configured protocol."""
+        self._stop_event.clear()
+        self._client = await self._open()
+        self._entered = True
+        return self
+
+    async def _open(self) -> aioimaplib.IMAP4:
+        """Connect and log in (a failed login closes the connection again)."""
         import ssl
 
         import aioimaplib
 
-        self._stop_event.clear()
-        # aioimaplib connects in the constructor, so the client is created here.
-        if self.config.ssl:
-            ssl_context = ssl.create_default_context()
-            self._client = aioimaplib.IMAP4_SSL(
-                self.config.host, self.config.port, ssl_context=ssl_context
-            )
-        else:
-            self._client = aioimaplib.IMAP4(self.config.host, self.config.port)
+        self._connection_lost = self._reconnect_needed = False
+
+        def lost(_exc: Exception | None) -> None:
+            if self._client is client:
+                self._connection_lost = True
+
+        # aioimaplib connects in the constructor. IMAP4_SSL takes no conn_lost_cb:
+        # IMAP4 with an SSL context is the same client.
+        ssl_context = ssl.create_default_context() if self.config.ssl else None
+        client = aioimaplib.IMAP4(
+            self.config.host,
+            self.config.port,
+            conn_lost_cb=lost,
+            ssl_context=ssl_context,  # ty: ignore[invalid-argument-type]  # None: plain IMAP
+        )
         try:
-            await self._connect(self._client)
+            await self._connect(client)
         except BaseException:
             # A failed __aenter__ gets no __aexit__: don't leave the connection open.
-            client, self._client = self._client, None
             with contextlib.suppress(Exception):
                 await client.logout()
             raise
-        return self
+        return client
+
+    async def _reconnect(self) -> aioimaplib.IMAP4:
+        """Replace a lost or failing connection by a new one."""
+        old, self._client = self._client, None
+        if old is not None and not self._connection_lost:
+            with contextlib.suppress(Exception):
+                await old.logout()
+        logger.info("Reconnecting to IMAP server %s", self.config.host)
+        self._client = await self._open()
+        return self._client
 
     async def _connect(self, client: aioimaplib.IMAP4) -> None:
         await client.wait_hello_from_server()
@@ -77,14 +102,15 @@ class EmailEventSource(EventSource):
     ) -> None:
         """Close connection and cleanup."""
         self._stop_event.set()
-        if self._client is None:
-            return
+        client, self._client = self._client, None
+        self._entered = False
+        if client is None or self._connection_lost:
+            return  # a lost connection would only time out
         try:
-            await self._client.close()
-            await self._client.logout()
+            await client.close()
+            await client.logout()
         except Exception:
             logger.exception("Error during email client cleanup")
-        self._client = None
 
     def _build_search_criteria(self) -> str:
         """Build IMAP search string from filters."""
@@ -132,14 +158,17 @@ class EmailEventSource(EventSource):
 
     async def events(self) -> AsyncGenerator[EventData]:
         """Monitor inbox and yield new email events."""
-        if self._client is None:
+        if not self._entered:
             msg = "EmailEventSource must be entered before iterating events"
             raise RuntimeError(msg)
-        client = self._client
         # FETCH RFC822 sets \Seen on the server; BODY.PEEK[] leaves the flags alone.
         fetch_item = "(RFC822)" if self.config.mark_seen else "(BODY.PEEK[])"
         while not self._stop_event.is_set():
             try:
+                # Servers drop idle or long-lived connections: connect anew then.
+                client = self._client
+                if client is None or self._connection_lost or self._reconnect_needed:
+                    client = await self._reconnect()
                 response = await client.uid_search(self._build_search_criteria())
                 if response.result != "OK":
                     msg = f"IMAP search failed: {_text(response.lines)}"
@@ -163,12 +192,19 @@ class EmailEventSource(EventSource):
                             await client.uid("store", uid, "+FLAGS", "(\\Seen)")
                         yield event
                     except Exception:
+                        if self._connection_lost:
+                            # Not this email's fault: fetch it again after reconnecting.
+                            self._handled_uids.discard(uid)
+                            raise
                         logger.exception("Error processing email %s", uid)
 
                 await self._wait(self.config.check_interval)
 
             except Exception:
                 logger.exception("Error checking emails")
+                # A timed-out or failed command may leave the connection unusable:
+                # the next check connects anew.
+                self._reconnect_needed = True
                 await self._wait(self.config.check_interval)
 
 

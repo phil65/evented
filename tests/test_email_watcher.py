@@ -152,6 +152,36 @@ async def test_failed_enter_logs_out(
     await asyncio.wait_for(server.wait_state("LOGOUT", USER), 2)
 
 
+async def test_reconnects_after_the_server_dropped_the_connection(
+    imap: tuple[MockImapServer, int],
+) -> None:
+    # IMAP servers close idle or long-lived connections: the source logged the failed
+    # search on every poll and never delivered an email again.
+    server, port = imap
+    async with EmailEventSource(_config(port)) as source:
+        connection = server.get_connection(USER)
+        connection.transport.close()
+        server._server_state.connections.pop(USER)
+        await asyncio.sleep(0.1)
+        server.receive(
+            _mock().Mail.create([USER], mail_from="a@example.com", subject="late", content="x")
+        )
+        events = await _collect(source, 1, timeout=4)
+    assert [e.subject for e in events] == ["late"]
+
+
+async def test_exit_after_a_dropped_connection_does_not_wait_for_timeouts(
+    imap: tuple[MockImapServer, int],
+) -> None:
+    # CLOSE and LOGOUT on a dead connection waited for aioimaplib's 10 s command timeout.
+    server, port = imap
+    source = EmailEventSource(_config(port))
+    await source.__aenter__()
+    server.get_connection(USER).transport.close()
+    await asyncio.sleep(0.1)
+    await asyncio.wait_for(source.__aexit__(None, None, None), 2)
+
+
 async def _drain(source: EventSource) -> None:
     async for _ in source.events():
         pass
