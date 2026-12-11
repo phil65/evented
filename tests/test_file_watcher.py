@@ -75,7 +75,8 @@ async def test_default_ignores_without_filters(tmp_path: Path) -> None:
         events = await _changes_until(
             source, tmp_path / "a.txt", [git / "index", tmp_path / "a.txt.swp", tmp_path / "a.txt"]
         )
-    assert [e.path for e in events] == [str(tmp_path / "a.txt")]
+    # macOS FSEvents may report a.txt more than once (created + modified).
+    assert {e.path for e in events} == {str(tmp_path / "a.txt")}
 
 
 def test_extension_filter_normalizes_dots() -> None:
