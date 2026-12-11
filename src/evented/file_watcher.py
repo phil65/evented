@@ -57,16 +57,17 @@ class FileSystemEventSource(EventSource):
             msg = "No paths specified to watch"
             raise ValueError(msg)
 
+        from watchfiles.filters import DefaultFilter
         from watchfiles.main import awatch
 
         self._stop_event = asyncio.Event()
-        watch_filter: Callable[[Change, str], bool] | None = None
+        # Always a filter: None would disable watchfiles' default one (.git,
+        # __pycache__, editor swap files, ...).
+        watch_filter: Callable[[Change, str], bool]
         if self.config.extensions:
             to_ignore = self.config.ignore_paths
             watch_filter = ExtensionFilter(self.config.extensions, ignore_paths=to_ignore)
-        elif self.config.ignore_paths:
-            from watchfiles.filters import DefaultFilter
-
+        else:
             watch_filter = DefaultFilter(ignore_paths=self.config.ignore_paths)
 
         self._watch = awatch(

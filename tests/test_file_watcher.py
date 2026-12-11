@@ -64,6 +64,20 @@ async def test_ignore_paths_without_extensions(tmp_path: Path) -> None:
     assert all(not e.path.startswith(str(skip)) for e in events)
 
 
+async def test_default_ignores_without_filters(tmp_path: Path) -> None:
+    # Without `extensions` / `ignore_paths` no filter at all was passed to watchfiles
+    # (None disables its default filter): changes in .git or editor swap files
+    # triggered events (and agent runs).
+    git = tmp_path / ".git"
+    git.mkdir()
+    config = FileWatchConfig(name="f", paths=[str(tmp_path)], debounce=50)
+    async with FileSystemEventSource(config) as source:
+        events = await _changes_until(
+            source, tmp_path / "a.txt", [git / "index", tmp_path / "a.txt.swp", tmp_path / "a.txt"]
+        )
+    assert [e.path for e in events] == [str(tmp_path / "a.txt")]
+
+
 def test_extension_filter_normalizes_dots() -> None:
     from watchfiles import Change
 
