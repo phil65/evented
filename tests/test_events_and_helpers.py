@@ -16,6 +16,22 @@ if TYPE_CHECKING:
     from evented.event_data import EventData
 
 
+async def test_default_template_keeps_line_breaks() -> None:
+    """Timestamp, header, metadata and content each start a new line."""
+    event = FunctionResultEventData(source="src", result="hello", metadata={"k": "v"})
+    config = TimeEventConfig(name="t", schedule="* * * * *", prompt="p")
+    text = await event.format(config)
+    assert text.splitlines() == [
+        f"at {event.timestamp}",
+        "Event from src:",
+        "Metadata:",
+        "k: v",
+        "hello",
+    ]
+    bare = config.model_copy(update={"include_metadata": False, "include_timestamp": False})
+    assert (await event.format(bare)).splitlines() == ["Event from src:", "hello"]
+
+
 async def test_format_renders_the_config_template() -> None:
     event = FunctionResultEventData(source="src", result="hello", metadata={"k": "v"})
     config = TimeEventConfig(name="t", schedule="* * * * *", prompt="p")

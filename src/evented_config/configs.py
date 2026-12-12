@@ -17,10 +17,12 @@ if TYPE_CHECKING:
     from evented.webhook_watcher import WebhookEventSource
 
 
-DEFAULT_TEMPLATE = """
-{%- if include_timestamp %}at {{ timestamp }}{% endif %}
+DEFAULT_TEMPLATE = """\
+{% if include_timestamp %}
+at {{ timestamp }}
+{% endif %}
 Event from {{ source }}:
-{%- if include_metadata %}
+{% if include_metadata %}
 Metadata:
 {% for key, value in metadata.items() %}
 {{ key }}: {{ value }}
