@@ -36,13 +36,7 @@ class EventSource(ABC):
 
     @abstractmethod
     def events(self) -> AsyncGenerator[EventData]:
-        """Get event iterator.
-
-        Returns:
-            AsyncIterator yielding events from this source
-
-        Note: This is a coroutine that returns an AsyncIterator
-        """
+        """Iterate over the events of this source (an async generator)."""
         raise NotImplementedError
 
     @classmethod

@@ -45,17 +45,18 @@ class EventManager:
         """Initialize event manager.
 
         Args:
-            configs: List of event configurations
+            configs: List of event configurations (disabled ones are not started)
             event_callbacks: List of event callbacks
             enable_events: Whether to enable event processing
         """
         self.configs = configs or []
         self.enabled = enable_events
         self._sources: dict[str, EventSource] = {}
+        self._starting: set[str] = set()
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._name_counter = itertools.count()
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._callbacks = event_callbacks or []
+        self._callbacks = list(event_callbacks or [])
         self._observers = defaultdict[str, list[EventObserver]](list)
 
     def add_callback(self, callback: EventCallback) -> None:
@@ -231,10 +232,11 @@ class EventManager:
         logger.debug("Setting up event source: %s (%s)", config.name, config.type)
         from evented.base import EventSource
 
-        if config.name in self._sources:
+        if config.name in self._sources or config.name in self._starting:
             msg = f"Event source already exists: {config.name}"
             raise ValueError(msg)
 
+        self._starting.add(config.name)
         try:
             source = EventSource.from_config(config)
             await source.__aenter__()
@@ -251,6 +253,8 @@ class EventManager:
             raise RuntimeError(msg) from e
         else:
             return source
+        finally:
+            self._starting.discard(config.name)
 
     async def remove_source(self, name: str) -> None:
         """Stop and remove an event source.
@@ -293,9 +297,22 @@ class EventManager:
         """Clean up all event sources and tasks.
 
         The manager stays usable: entering it again starts the configured sources anew.
+
+        A source that fails to stop does not keep the others running: its error is raised
+        after all of them were stopped (several errors as an `ExceptionGroup`).
         """
+        errors: list[Exception] = []
         for name in list(self._sources):
-            await self.remove_source(name)
+            try:
+                await self.remove_source(name)
+            except Exception as e:  # noqa: BLE001
+                e.add_note(f"While stopping event source {name!r}")
+                errors.append(e)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            msg = "Several event sources failed to stop"
+            raise ExceptionGroup(msg, errors)
 
     async def __aenter__(self) -> Self:
         """Allow using manager as async context manager."""
@@ -303,10 +320,14 @@ class EventManager:
             return self
         try:
             for trigger in self.configs:
-                await self.add_source(trigger)
+                if trigger.enabled:
+                    await self.add_source(trigger)
         except BaseException:
             # `async with` calls no __aexit__ when __aenter__ raises: stop what started.
-            await self.cleanup()
+            try:
+                await self.cleanup()
+            except Exception:
+                logger.exception("Error while stopping the event sources already started")
             raise
         return self
 
@@ -440,13 +461,3 @@ class EventObserver:
             await execute(self.callback, event)
         except Exception:
             logger.exception("Error in event observer")
-
-
-if __name__ == "__main__":
-    from evented.event_data import EventData
-
-    async def dummy_callback(event: EventData) -> None:
-        if prompt := event.to_prompt():
-            print(f"Received: {prompt}")
-
-    event_manager = EventManager(event_callbacks=[dummy_callback])

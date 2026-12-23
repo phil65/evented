@@ -1,6 +1,7 @@
 """Webhook event source."""
 
 import asyncio
+import contextlib
 from typing import TYPE_CHECKING, Self
 
 from evented.base import EventSource
@@ -101,8 +102,15 @@ class WebhookEventSource(EventSource):
         self.server = uvicorn.Server(config=cfg)
         # serve() only returns on shutdown, so run it in the background.
         self._server_task = asyncio.create_task(self._serve(self.server))
-        while not self.server.started and not self._server_task.done():
-            await asyncio.sleep(0.01)
+        try:
+            while not self.server.started and not self._server_task.done():
+                await asyncio.sleep(0.01)
+        except BaseException:
+            # Cancelled: a failed __aenter__ gets no __aexit__, and the server would keep
+            # running (and its port bound).
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self._stop_server())
+            raise
         if self._server_task.done():
             task, self._server_task, self.server = self._server_task, None, None
             task.result()  # Re-raise startup errors
@@ -127,12 +135,18 @@ class WebhookEventSource(EventSource):
     ) -> None:
         """Stop webhook server."""
         self._stop_event.set()
-        if self.server:
-            self.server.should_exit = True
-        if self._server_task:
-            await self._server_task
-        self.server = None
-        self._server_task = None
+        await self._stop_server()
+
+    async def _stop_server(self) -> None:
+        server, task = self.server, self._server_task
+        if server is None or task is None:
+            return
+        # uvicorn told to exit while it still starts up leaves its sockets open.
+        while not server.started and not task.done():
+            await asyncio.sleep(0.01)
+        server.should_exit = True
+        self.server = self._server_task = None
+        await task
 
     async def events(self) -> AsyncGenerator[EventData]:
         """Yield events as they arrive."""
