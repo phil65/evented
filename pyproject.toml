@@ -23,7 +23,7 @@ keywords = [
   "webhooks",
 ]
 classifiers = [
-  "Development Status :: 4 - Beta",
+  "Development Status :: 7 - Inactive",
   "Framework :: AsyncIO",
   "Framework :: Pydantic",
   "Framework :: Pydantic :: 2",

@@ -1,5 +1,12 @@
 # Evented
 
+**This package is no longer maintained.** Events from outside (mail, webhooks, code forges, ...)
+are better served by MCP servers that publish them as
+[MCP events](https://modelcontextprotocol.io/extensions/events/overview): any MCP client can
+subscribe to those. [agentpool](https://github.com/phil65/agentpool), which this package was
+written for, does that since 2.45.1 and has file, schedule and function triggers of its own.
+The released versions stay on PyPI.
+
 [![PyPI License](https://img.shields.io/pypi/l/evented.svg)](https://pypi.org/project/evented/)
 [![Package status](https://img.shields.io/pypi/status/evented.svg)](https://pypi.org/project/evented/)
 [![Monthly downloads](https://img.shields.io/pypi/dm/evented.svg)](https://pypi.org/project/evented/)
