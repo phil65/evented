@@ -151,6 +151,9 @@ class WebhookConfig(EventSourceConfig):
     )
     """Optional secret for request validation (HMAC signature, see the docs)."""
 
+    max_queue: int = Field(default=1000, gt=0, examples=[100, 1000], title="Queue limit")
+    """Events waiting to be processed at most; requests beyond that get HTTP 503."""
+
     model_config = ConfigDict(json_schema_extra={"x-doc-title": "Webhook"})
 
     def get_event_source(self) -> WebhookEventSource:
@@ -241,6 +244,18 @@ class EmailConfig(EventSourceConfig):
 
     mark_seen: bool = Field(default=True, title="Mark emails as seen")
     """Whether to mark processed emails as seen"""
+
+    state_file: str | None = Field(
+        default=None,
+        examples=["~/.local/state/myapp/emails.json"],
+        title="State file",
+    )
+    """JSON file to remember handled emails in across restarts.
+
+    For `mark_seen=False`: without it, a restart delivers all unseen emails again. An email
+    counts as handled once the consumer asks for the next one, so an interrupted one comes again.
+    Sources may share a file within one process; different processes need different files.
+    """
 
     filters: dict[str, str] = Field(
         default_factory=dict,

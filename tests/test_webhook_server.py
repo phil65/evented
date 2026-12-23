@@ -83,3 +83,13 @@ async def test_stop_does_not_wait_for_a_stalled_request() -> None:
     finally:
         writer.close()
     assert source.server is None
+
+
+async def test_full_queue_refuses_requests() -> None:
+    config = WebhookConfig(name="w", port=8098, path="/hook", max_queue=2)
+    source = WebhookEventSource(config)
+    client = TestClient(source.app)
+    codes = [client.post("/hook", json={"n": n}).status_code for n in range(3)]
+    assert codes == [HTTPStatus.OK, HTTPStatus.OK, HTTPStatus.SERVICE_UNAVAILABLE]
+    source._queue.get_nowait()
+    assert client.post("/hook", json={"n": 3}).status_code == HTTPStatus.OK

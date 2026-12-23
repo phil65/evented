@@ -78,7 +78,8 @@ class EventManager:
 
         Callbacks run one after another, in registration order: an async callback is
         awaited before the next one starts (they are not run concurrently), so a slow
-        callback delays the others and the source's next event.
+        callback delays the others and the source's next event. Other sources go on
+        meanwhile, so an async callback may run several times at once.
         """
         if not self.enabled:
             return
@@ -133,6 +134,7 @@ class EventManager:
         port: int = 8000,
         secret: str | SecretStr | None = None,
         host: str = "127.0.0.1",
+        max_queue: int = 1000,
     ) -> EventSource:
         """Add webhook event source.
 
@@ -142,10 +144,13 @@ class EventManager:
             port: Port to listen on
             secret: Optional secret for request validation
             host: Interface to bind to (loopback by default)
+            max_queue: Waiting events at most; further requests get HTTP 503
         """
         name = name or self._new_name("webhook")
         sec = SecretStr(secret) if isinstance(secret, str) else secret
-        config = WebhookConfig(name=name, path=path, port=port, secret=sec, host=host)
+        config = WebhookConfig(
+            name=name, path=path, port=port, secret=sec, host=host, max_queue=max_queue
+        )
         return await self.add_source(config)
 
     async def add_timed_event(
@@ -189,6 +194,7 @@ class EventManager:
         mark_seen: bool = True,
         filters: dict[str, str] | None = None,
         max_size: int | None = None,
+        state_file: str | None = None,
     ) -> EventSource:
         """Add email monitoring event source.
 
@@ -204,6 +210,7 @@ class EventManager:
             mark_seen: Whether to mark processed emails as seen
             filters: Optional email filtering criteria
             max_size: Maximum email size in bytes
+            state_file: JSON file to remember handled emails in across restarts
         """
         config = EmailConfig(
             name=name or self._new_name("email"),
@@ -217,6 +224,7 @@ class EventManager:
             mark_seen=mark_seen,
             filters=filters or {},
             max_size=max_size,
+            state_file=state_file,
         )
         return await self.add_source(config)
 

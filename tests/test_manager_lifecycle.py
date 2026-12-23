@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from evented.event_data import WebhookEventData
 from evented.event_manager import EventManager
 from evented.webhook_watcher import WebhookEventSource
 from evented_config import TimeEventConfig, WebhookConfig
@@ -189,3 +190,26 @@ async def test_cancelled_webhook_start_stops_the_server() -> None:
         await task
     async with WebhookEventSource(config):  # the port is free
         pass
+
+
+async def test_slow_callback_does_not_hold_up_other_sources() -> None:
+    fast: list[EventData] = []
+    release = asyncio.Event()
+
+    async def callback(event: EventData) -> None:
+        if event.source == "slow":
+            await release.wait()
+        else:
+            fast.append(event)
+
+    async with EventManager(event_callbacks=[callback]) as manager:
+        slow = await manager.add_webhook("/hook", name="slow", port=_free_port())
+        other = await manager.add_webhook("/hook", name="fast", port=_free_port())
+        for source in (slow, other):
+            assert isinstance(source, WebhookEventSource)
+            for _ in range(2):
+                source._queue.put_nowait(WebhookEventData(source=source.config.name, payload={}))
+        await asyncio.sleep(0.1)
+        assert len(fast) == 2  # noqa: PLR2004
+        assert slow._queue.qsize() == 1  # one at a time, in order
+        release.set()

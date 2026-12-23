@@ -5,12 +5,14 @@ from typing import TYPE_CHECKING, Any
 from pydantic import SecretStr
 import pytest
 
+from evented.email_state import _format_ranges, _parse_ranges
 from evented.email_watcher import EmailEventSource
 from evented_config import EmailConfig
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from pathlib import Path
 
     from aioimaplib.imap_testing_server import MockImapServer
 
@@ -42,6 +44,14 @@ async def imap(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[MockImapS
         search(self, tag, *mapped)
 
     monkeypatch.setattr(mock.ImapProtocol, "search", search_unseen)
+    connection_made = mock.ImapProtocol.connection_made
+
+    def fixed_uidvalidity(self: Any, transport: Any) -> None:
+        # The mock takes the time of each connection: real servers keep the value.
+        self.uidvalidity = getattr(server, "uidvalidity", 1)
+        connection_made(self, transport)
+
+    monkeypatch.setattr(mock.ImapProtocol, "connection_made", fixed_uidvalidity)
     server = mock.MockImapServer(loop=asyncio.get_running_loop())
     srv = await server.run_server(host="127.0.0.1", port=0)
     port = srv.sockets[0].getsockname()[1]
@@ -384,6 +394,112 @@ async def test_folder_names_are_quoted_when_needed(
     async with EmailEventSource(_config(port, folder=folder)):
         pass
     assert selected == [sent]
+
+
+def _receive(server: MockImapServer, *subjects: str) -> None:
+    for subject in subjects:
+        server.receive(
+            _mock().Mail.create([USER], mail_from="a@example.com", subject=subject, content="x")
+        )
+
+
+async def _subjects(config: EmailConfig, count: int, timeout: float = 0.5) -> list[str]:
+    async with EmailEventSource(config) as source:
+        return [e.subject for e in await _collect(source, count, timeout=timeout)]
+
+
+async def test_state_file_remembers_emails_across_restarts(
+    imap: tuple[MockImapServer, int], tmp_path: Path
+) -> None:
+    server, port = imap
+    path = tmp_path / "new" / "state.json"
+    config = _config(port, mark_seen=False, state_file=str(path))
+    _receive(server, "one", "two")
+    # One more than there are: the consumer has to ask for the next email.
+    assert await _subjects(config, 3) == ["one", "two"]
+    _receive(server, "three")
+    assert await _subjects(config, 3) == ["three"]
+    # Another source keeps its own list in the same file.
+    other = config.model_copy(update={"name": "other"})
+    assert await _subjects(other, 4) == ["one", "two", "three"]
+    assert await _subjects(config, 1) == []
+    assert "pw" not in path.read_text()
+
+
+async def test_interrupted_email_is_delivered_again(
+    imap: tuple[MockImapServer, int], tmp_path: Path
+) -> None:
+    server, port = imap
+    config = _config(port, mark_seen=False, state_file=str(tmp_path / "state.json"))
+    _receive(server, "one", "two")
+    assert await _subjects(config, 2) == ["one", "two"]  # stops while handling "two"
+    assert await _subjects(config, 2) == ["two"]
+
+
+async def test_new_uidvalidity_forgets_the_handled_uids(
+    imap: tuple[MockImapServer, int], tmp_path: Path
+) -> None:
+    server, port = imap
+    config = _config(port, mark_seen=False, state_file=str(tmp_path / "state.json"))
+    _receive(server, "one")
+    assert await _subjects(config, 2) == ["one"]
+    server.uidvalidity = 2  # type: ignore[attr-defined]
+    assert await _subjects(config, 2) == ["one"]
+
+
+async def test_entering_again_delivers_an_interrupted_email(
+    imap: tuple[MockImapServer, int], tmp_path: Path
+) -> None:
+    server, port = imap
+    _receive(server, "one", "two")
+    source = EmailEventSource(
+        _config(port, mark_seen=False, state_file=str(tmp_path / "state.json"))
+    )
+    async with source:
+        assert len(await _collect(source, 2)) == 2  # noqa: PLR2004  # stops at "two"
+    async with source:
+        assert [e.subject for e in await _collect(source, 2, timeout=0.5)] == ["two"]
+
+
+async def test_state_file_is_not_used_without_uidvalidity(
+    imap: tuple[MockImapServer, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server, port = imap
+    send = _mock().ImapProtocol.send_untagged_line
+
+    def without_uidvalidity(self: Any, line: str, *args: Any, **kwargs: Any) -> None:
+        if "UIDVALIDITY" not in line:
+            send(self, line, *args, **kwargs)
+
+    monkeypatch.setattr(_mock().ImapProtocol, "send_untagged_line", without_uidvalidity)
+    path = tmp_path / "state.json"
+    config = _config(port, mark_seen=False, state_file=str(path))
+    _receive(server, "one")
+    assert await _subjects(config, 2) == ["one"]
+    assert await _subjects(config, 2) == ["one"]
+    assert not path.exists()
+    assert "gives no UIDVALIDITY" in caplog.text
+
+
+@pytest.mark.parametrize("content", ["not json", "{}", '{"token": "x"}'])
+async def test_other_file_as_state_file_fails_the_start(
+    imap: tuple[MockImapServer, int], tmp_path: Path, content: str
+) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(content)
+    with pytest.raises(ValueError, match=r"state\.json is not an evented email state file"):
+        await _subjects(_config(imap[1], state_file=str(path)), 1)
+    assert path.read_text() == content
+
+
+def test_uid_ranges() -> None:
+    uids = {"1", "2", "3", "7", "9", "10"}
+    assert _format_ranges(uids) == "1-3,7,9-10"
+    assert _parse_ranges("1-3,7,9-10") == uids
+    assert _parse_ranges(_format_ranges(set())) == set()
 
 
 async def _drain(source: EventSource) -> None:

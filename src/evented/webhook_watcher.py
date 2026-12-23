@@ -35,9 +35,9 @@ def _is_loopback(host: str) -> bool:
 class WebhookEventSource(EventSource):
     """Listens for webhook events on configured endpoint.
 
-    Received events wait in an unbounded queue until `events()` takes them: a flood of
-    requests (or a consumer that stops reading) grows memory. Bind to loopback or set a
-    `secret` on public interfaces.
+    Received events wait in a queue until `events()` takes them. When `max_queue` events
+    wait, further requests are refused with HTTP 503. Bind to loopback or set a `secret` on
+    public interfaces.
     """
 
     shutdown_timeout: int = 5
@@ -52,7 +52,7 @@ class WebhookEventSource(EventSource):
 
         self.config = config
         self.app = FastAPI()
-        self._queue = asyncio.Queue[EventData]()
+        self._queue = asyncio.Queue[EventData](maxsize=config.max_queue)
         self.server: uvicorn.Server | None = None
         self._server_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
@@ -74,7 +74,13 @@ class WebhookEventSource(EventSource):
             if not isinstance(payload, dict):
                 return JSONResponse({"status": "JSON object expected"}, status_code=400)
             event = WebhookEventData.create(source=self.config.name, payload=payload)
-            await self._queue.put(event)
+            try:
+                self._queue.put_nowait(event)
+            except asyncio.QueueFull:
+                logger.warning("Webhook %r refuses a request: queue is full", self.config.name)
+                return JSONResponse(
+                    {"status": "queue full"}, status_code=503, headers={"Retry-After": "60"}
+                )
             return {"status": "ok"}
 
         self.app.post(config.path)(handle_webhook)

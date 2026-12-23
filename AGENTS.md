@@ -20,8 +20,11 @@ Two import packages ship in one distribution: `evented` (runtime) and `evented_c
 - Sources (one per file, heavy deps imported lazily inside methods):
   - `file_watcher.py`: `FileSystemEventSource` (watchfiles `awatch`), `ExtensionFilter`.
   - `webhook_watcher.py`: `WebhookEventSource` (FastAPI app + uvicorn server run as a
-    background task between `__aenter__`/`__aexit__`; events via an `asyncio.Queue`).
-  - `email_watcher.py`: `EmailEventSource` (aioimaplib polling, `filters` -> IMAP criteria).
+    background task between `__aenter__`/`__aexit__`; events via an `asyncio.Queue` of
+    `max_queue`, 503 when full).
+  - `email_watcher.py`: `EmailEventSource` (aioimaplib polling, `filters` -> IMAP criteria);
+    `email_state.py`: handled UIDs in `EmailConfig.state_file`, saved after the consumer took the
+    next event (at-least-once), valid for one UIDVALIDITY.
   - `timed_watcher.py`: `TimeEventSource` (croniter schedule, optional timezone/skip_missed).
 - `src/evented/event_data.py`: `EventData` (abstract `to_prompt()`, frozen, Jinja `format()`
   via jinjarope using the config's `template`) and subclasses `FileEventData`, `EmailEventData`,

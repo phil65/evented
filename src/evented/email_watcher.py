@@ -7,6 +7,7 @@ import re
 from typing import TYPE_CHECKING, Any, Self
 
 from evented.base import EventSource
+from evented.email_state import EmailState
 from evented.event_data import EmailEventData
 from evented.log import get_logger
 
@@ -37,6 +38,11 @@ class EmailEventSource(EventSource):
         # mails stay UNSEEN on the server, and a mail that can't be processed must not be
         # retried on every poll.
         self._handled_uids: set[str] = set()
+        self._uidvalidity: int | None = None
+        self._state: EmailState | None = None
+        if config.state_file:
+            mailbox = f"{config.username}@{config.host}:{config.port}/{config.folder}"
+            self._state = EmailState(config.state_file, key=f"{config.name}: {mailbox}")
         self._fetch_failures = Counter[str]()
         self._entered = False
         self._connection_lost = False
@@ -45,6 +51,8 @@ class EmailEventSource(EventSource):
     async def __aenter__(self) -> Self:
         """Connect to email server with configured protocol."""
         self._stop_event.clear()
+        if self._state:
+            self._uidvalidity = None  # load the file again: it lacks interrupted emails
         self._client = await self._open()
         self._entered = True
         return self
@@ -124,6 +132,22 @@ class EmailEventSource(EventSource):
         if response.result != "OK":
             msg = f"Cannot select folder {self.config.folder!r}: {_text(response.lines)}"
             raise RuntimeError(msg)
+        match = re.search(r"\[UIDVALIDITY (\d+)\]", _text(response.lines), re.IGNORECASE)
+        uidvalidity = int(match[1]) if match else None
+        if uidvalidity is None:
+            # UIDs may mean other emails in the next session.
+            self._uidvalidity = None
+            if self._state:
+                logger.warning(
+                    "IMAP server %s gives no UIDVALIDITY: %s is not used",
+                    self.config.host,
+                    self._state.path,
+                )
+        elif uidvalidity != self._uidvalidity:
+            # First connection, or the server numbered the emails anew.
+            self._handled_uids = self._state.load(uidvalidity) if self._state else set()
+            self._fetch_failures.clear()
+            self._uidvalidity = uidvalidity
 
     async def __aexit__(
         self,
@@ -187,6 +211,14 @@ class EmailEventSource(EventSource):
             body=content,
             metadata=meta,
         )
+
+    def _save_state(self, uid: str) -> None:
+        if self._state is None or self._uidvalidity is None or uid not in self._handled_uids:
+            return
+        try:
+            self._state.save(self._uidvalidity, self._handled_uids)
+        except OSError, ValueError:
+            logger.exception("Cannot save the email state to %s", self._state.path)
 
     async def _take_email(self, client: aioimaplib.IMAP4, uid: str) -> EventData | None:
         """Fetch an email and mark it seen; None if it can't be turned into an event.
@@ -255,6 +287,7 @@ class EmailEventSource(EventSource):
                         continue
                     if event := await self._take_email(client, uid):
                         yield event
+                    self._save_state(uid)
                     if self._reconnect_needed:
                         break
 

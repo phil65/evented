@@ -105,8 +105,13 @@ You can also pass a list of configs to the manager: `EventManager(configs=[...])
 | `EmailConfig` (`email`) | `EmailEventSource` | aioimaplib (IMAP) | `EmailEventData` |
 | `TimeEventConfig` (`time`) | `TimeEventSource` | croniter | `TimeEventData` |
 
-The webhook source keeps received events in an unbounded queue until they are processed: bind
-it to loopback (the default) or set a `secret` before exposing it.
+The webhook source queues received events until they are processed. When `max_queue` (1000)
+events wait, further requests get HTTP 503. Bind it to loopback (the default) or set a `secret`
+before exposing it.
+
+The email source marks delivered emails as seen. With `mark_seen=False`, set a `state_file` to
+keep a restart from delivering unseen emails again. An email whose processing was interrupted
+is delivered again.
 
 ## Features
 
@@ -115,7 +120,8 @@ it to loopback (the default) or set a `secret` before exposing it.
 - **`EventManager`**: runs several sources at once, calls sync or async callbacks, and has
   shortcuts like `add_file_watch()`, `add_webhook()`, `add_email_watch()` and
   `add_timed_event()`. Callbacks run one at a time, in registration order (async callbacks
-  are awaited in turn, not concurrently), so a slow callback holds up the others.
+  are awaited in turn, not concurrently), so a slow callback holds up the others and the next
+  event of its source. Other sources go on meanwhile.
 - **Function tracking**: `@manager.track()` emits a `FunctionResultEventData` for each call,
   with arguments, duration and success/error status in `metadata`.
 - **Prompt templates**: `await event.format(config)` renders an event with the source's Jinja
