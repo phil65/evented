@@ -1,7 +1,9 @@
 """Email event source."""
 
 import asyncio
+from collections import Counter
 import contextlib
+import re
 from typing import TYPE_CHECKING, Any, Self
 
 from evented.base import EventSource
@@ -20,6 +22,9 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+MAX_REFUSED_FETCHES = 3
+"""Give up on an email after the server refused (NO / BAD) to send it this often."""
+
 
 class EmailEventSource(EventSource):
     """Monitors email inbox for events."""
@@ -28,10 +33,11 @@ class EmailEventSource(EventSource):
         self.config = config
         self._stop_event = asyncio.Event()
         self._client: aioimaplib.IMAP4 | None = None
-        # UIDs delivered (or failed) in this session: with mark_seen=False the mails stay
-        # UNSEEN on the server, and a mail that can't be processed must not be retried
-        # on every poll.
+        # UIDs delivered (or failed to parse) in this session: with mark_seen=False the
+        # mails stay UNSEEN on the server, and a mail that can't be processed must not be
+        # retried on every poll.
         self._handled_uids: set[str] = set()
+        self._fetch_failures = Counter[str]()
         self._entered = False
         self._connection_lost = False
         self._reconnect_needed = False
@@ -66,30 +72,55 @@ class EmailEventSource(EventSource):
         )
         try:
             await self._connect(client)
+        except TimeoutError, asyncio.CancelledError:
+            _close_connection(client)  # LOGOUT would time out too, or hold up the caller
+            raise
         except BaseException:
             # A failed __aenter__ gets no __aexit__: don't leave the connection open.
-            with contextlib.suppress(Exception):
-                await client.logout()
+            await self._logout(client)
             raise
         return client
+
+    async def _logout(self, client: aioimaplib.IMAP4) -> None:
+        """Log out if the server still answers, and close the connection in any case."""
+        try:
+            with contextlib.suppress(Exception):
+                await client.logout()
+        finally:
+            _close_connection(client)
 
     async def _reconnect(self) -> aioimaplib.IMAP4:
         """Replace a lost or failing connection by a new one."""
         old, self._client = self._client, None
         if old is not None and not self._connection_lost:
-            with contextlib.suppress(Exception):
-                await old.logout()
+            await self._logout(old)
         logger.info("Reconnecting to IMAP server %s", self.config.host)
         self._client = await self._open()
         return self._client
 
     async def _connect(self, client: aioimaplib.IMAP4) -> None:
-        await client.wait_hello_from_server()
+        # After the greeting aioimaplib asks for the capabilities while holding its state
+        # lock. Without an answer neither its timeout nor a cancellation gets past that
+        # lock (Condition.wait() takes it again first): wait from outside, and release it.
+        hello = asyncio.ensure_future(client.wait_hello_from_server())
+        try:
+            await asyncio.wait({hello}, timeout=client.timeout)
+        finally:
+            if not hello.done():
+                _cancel_tasks(client)
+                hello.cancel()
+                await asyncio.gather(hello, return_exceptions=True)
+        try:
+            hello.result()  # raises connection errors
+        except (TimeoutError, asyncio.CancelledError) as e:
+            address = f"{self.config.host}:{self.config.port}"
+            msg = f"IMAP server {address} did not answer within {client.timeout:g} seconds"
+            raise TimeoutError(msg) from e
         response = await client.login(self.config.username, self.config.password.get_secret_value())
         if response.result != "OK":
             msg = f"IMAP login failed: {_text(response.lines)}"
             raise RuntimeError(msg)
-        response = await client.select(self.config.folder)
+        response = await client.select(_quote_folder(self.config.folder))
         if response.result != "OK":
             msg = f"Cannot select folder {self.config.folder!r}: {_text(response.lines)}"
             raise RuntimeError(msg)
@@ -111,6 +142,8 @@ class EmailEventSource(EventSource):
             await client.logout()
         except Exception:
             logger.exception("Error during email client cleanup")
+        finally:
+            _close_connection(client)
 
     def _build_search_criteria(self) -> str:
         """Build IMAP search string from filters."""
@@ -140,7 +173,11 @@ class EmailEventSource(EventSource):
         email_msg = BytesParser(policy=policy.default).parsebytes(email_bytes)
         assert isinstance(email_msg, EmailMessage)
         body = email_msg.get_body(preferencelist=("plain", "html"))
-        content = body.get_content() if body is not None else ""
+        try:
+            content = body.get_content() if body is not None else ""
+        except LookupError:  # a charset Python doesn't know
+            payload = body.get_payload(decode=True) if body is not None else b""
+            content = payload.decode(errors="replace") if isinstance(payload, bytes) else ""
 
         meta = {"date": email_msg["date"], "message_id": email_msg["message-id"]}
         return EmailEventData(
@@ -150,6 +187,44 @@ class EmailEventSource(EventSource):
             body=content,
             metadata=meta,
         )
+
+    async def _take_email(self, client: aioimaplib.IMAP4, uid: str) -> EventData | None:
+        """Fetch an email and mark it seen; None if it can't be turned into an event.
+
+        Raises when the fetch itself fails: the email is fetched again after reconnecting.
+        """
+        try:
+            # Not RFC822, which sets \\Seen on the server: an email whose transfer breaks
+            # off would never be found again.
+            fetched = await client.uid("fetch", uid, "(BODY.PEEK[])")
+        except Exception:
+            self._fetch_failures[uid] += 1
+            raise
+        if fetched.result != "OK":
+            self._fetch_failures[uid] += 1
+            logger.warning("Cannot fetch email %s: %s", uid, _text(fetched.lines))
+            if self._fetch_failures[uid] >= MAX_REFUSED_FETCHES:
+                self._handled_uids.add(uid)
+            return None
+        self._handled_uids.add(uid)
+        email_bytes = next(
+            (bytes(line) for line in fetched.lines if isinstance(line, bytearray)), None
+        )
+        if email_bytes is None:  # deleted meanwhile
+            return None
+        event = None
+        try:
+            event = self._process_email(email_bytes)
+        except Exception:
+            logger.exception("Error processing email %s", uid)
+        if self.config.mark_seen:
+            try:
+                await client.uid("store", uid, "+FLAGS", "(\\Seen)")
+            except Exception:
+                # Deliver it anyway: at worst it comes again after a restart.
+                logger.exception("Cannot mark email %s as seen", uid)
+                self._reconnect_needed = True
+        return event
 
     async def _wait(self, seconds: float) -> None:
         """Sleep until the next check, or until the source is stopped."""
@@ -161,8 +236,6 @@ class EmailEventSource(EventSource):
         if not self._entered:
             msg = "EmailEventSource must be entered before iterating events"
             raise RuntimeError(msg)
-        # FETCH RFC822 sets \Seen on the server; BODY.PEEK[] leaves the flags alone.
-        fetch_item = "(RFC822)" if self.config.mark_seen else "(BODY.PEEK[])"
         while not self._stop_event.is_set():
             try:
                 # Servers drop idle or long-lived connections: connect anew then.
@@ -175,28 +248,15 @@ class EmailEventSource(EventSource):
                     raise RuntimeError(msg)  # noqa: TRY301
                 uids = response.lines[0].decode().split() if response.lines else []
 
-                for uid in uids:
+                # Emails whose fetch failed before come last: one that always fails must
+                # not hold up the others.
+                for uid in sorted(uids, key=lambda uid: self._fetch_failures[uid]):
                     if uid in self._handled_uids:
                         continue
-                    self._handled_uids.add(uid)
-                    try:
-                        fetched = await client.uid("fetch", uid, fetch_item)
-                        email_bytes = next(
-                            (bytes(line) for line in fetched.lines if isinstance(line, bytearray)),
-                            None,
-                        )
-                        if email_bytes is None:
-                            continue
-                        event = self._process_email(email_bytes)
-                        if self.config.mark_seen:
-                            await client.uid("store", uid, "+FLAGS", "(\\Seen)")
+                    if event := await self._take_email(client, uid):
                         yield event
-                    except Exception:
-                        if self._connection_lost:
-                            # Not this email's fault: fetch it again after reconnecting.
-                            self._handled_uids.discard(uid)
-                            raise
-                        logger.exception("Error processing email %s", uid)
+                    if self._reconnect_needed:
+                        break
 
                 await self._wait(self.config.check_interval)
 
@@ -208,10 +268,29 @@ class EmailEventSource(EventSource):
                 await self._wait(self.config.check_interval)
 
 
+def _cancel_tasks(client: aioimaplib.IMAP4) -> None:
+    if client.protocol is not None:
+        for task in tuple(client.protocol.tasks):
+            task.cancel()
+
+
+def _close_connection(client: aioimaplib.IMAP4) -> None:
+    """Close the socket: aioimaplib leaves it open when LOGOUT fails."""
+    if client.protocol is not None and client.protocol.transport is not None:
+        client.protocol.transport.close()
+
+
 def _quote(value: str) -> str:
     """Quote a value as an IMAP quoted string."""
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
+
+
+def _quote_folder(folder: str) -> str:
+    """Quote a mailbox name if it needs it (`[Gmail]/All Mail`) and isn't quoted already."""
+    if len(folder) > 1 and folder.startswith('"') and folder.endswith('"'):
+        return folder
+    return folder if re.fullmatch(r'[^\s(){%*"\\]+', folder) else _quote(folder)
 
 
 def _text(lines: list[Any]) -> str:

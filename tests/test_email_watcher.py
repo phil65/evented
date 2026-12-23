@@ -182,6 +182,210 @@ async def test_exit_after_a_dropped_connection_does_not_wait_for_timeouts(
     await asyncio.wait_for(source.__aexit__(None, None, None), 2)
 
 
+async def test_silent_server_times_out_with_a_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    import aioimaplib
+
+    init = aioimaplib.IMAP4.__init__
+
+    def quick(self: Any, *args: Any, **kwargs: Any) -> None:
+        init(self, *args, timeout=0.2, **kwargs)
+
+    monkeypatch.setattr(aioimaplib.IMAP4, "__init__", quick)
+    disconnected = asyncio.Event()
+
+    async def silent(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read()
+        disconnected.set()
+        writer.close()
+
+    server = await asyncio.start_server(silent, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    with pytest.raises(TimeoutError, match=f"127.0.0.1:{port} did not answer"):
+        await asyncio.wait_for(EmailEventSource(_config(port)).__aenter__(), 5)
+    await asyncio.wait_for(disconnected.wait(), 2)  # the connection was left open before
+    server.close()
+
+
+async def test_server_going_quiet_after_its_greeting_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Hung forever, uncancellable: aioimaplib waits for the capabilities holding a lock.
+    import aioimaplib
+
+    init = aioimaplib.IMAP4.__init__
+
+    def quick(self: Any, *args: Any, **kwargs: Any) -> None:
+        init(self, *args, timeout=0.2, **kwargs)
+
+    monkeypatch.setattr(aioimaplib.IMAP4, "__init__", quick)
+    disconnected = asyncio.Event()
+
+    async def greeting_only(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writer.write(b"* OK IMAP4rev1 ready\r\n")
+        await reader.read()
+        disconnected.set()
+        writer.close()
+
+    server = await asyncio.start_server(greeting_only, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    with pytest.raises(TimeoutError, match="did not answer"):
+        await asyncio.wait_for(EmailEventSource(_config(port)).__aenter__(), 5)
+    await asyncio.wait_for(disconnected.wait(), 2)
+    server.close()
+
+
+async def test_failed_fetch_is_retried_after_the_other_emails(
+    imap: tuple[MockImapServer, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The UID was remembered before the fetch: a timed-out fetch lost the email.
+    import aioimaplib
+
+    server, port = imap
+    for subject in ("first", "second"):
+        server.receive(
+            _mock().Mail.create([USER], mail_from="a@example.com", subject=subject, content="x")
+        )
+    uid = aioimaplib.IMAP4.uid
+    failures = iter([True])
+
+    async def flaky(self: Any, command: str, *args: str) -> Any:
+        if command == "fetch" and next(failures, False):
+            raise aioimaplib.CommandTimeout(None)
+        return await uid(self, command, *args)
+
+    monkeypatch.setattr(aioimaplib.IMAP4, "uid", flaky)
+    async with EmailEventSource(_config(port)) as source:
+        events = await _collect(source, 2, timeout=5)
+    assert [e.subject for e in events] == ["second", "first"]
+
+
+async def test_email_is_delivered_when_marking_it_seen_fails(
+    imap: tuple[MockImapServer, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import aioimaplib
+
+    server, port = imap
+    server.receive(_mock().Mail.create([USER], mail_from="a@example.com", subject="s", content="x"))
+    uid = aioimaplib.IMAP4.uid
+    commands: list[tuple[str, ...]] = []
+
+    async def no_store(self: Any, command: str, *args: str) -> Any:
+        commands.append((command, *args))
+        if command == "store":
+            raise aioimaplib.CommandTimeout(None)
+        return await uid(self, command, *args)
+
+    monkeypatch.setattr(aioimaplib.IMAP4, "uid", no_store)
+    async with EmailEventSource(_config(port)) as source:
+        assert len(await _collect(source, 2, timeout=2.5)) == 1
+    # Never RFC822: the server flags the email as seen before its transfer is complete.
+    assert [c[2] for c in commands if c[0] == "fetch"] == ["(BODY.PEEK[])"]
+
+
+async def test_unknown_charset_does_not_lose_the_email() -> None:
+    raw = b"Subject: s\r\nContent-Type: text/plain; charset=unknown-8bit\r\n\r\ncaf\xc3\xa9"
+    event = EmailEventSource(_config(1))._process_email(raw)
+    assert event.to_prompt().endswith("café")
+
+
+async def test_cancelling_the_start_does_not_wait_for_the_server() -> None:
+    async def greeting_only(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writer.write(b"* OK IMAP4rev1 ready\r\n")
+        await reader.read()
+        writer.close()
+
+    server = await asyncio.start_server(greeting_only, "127.0.0.1", 0)
+    source = EmailEventSource(_config(server.sockets[0].getsockname()[1]))
+    task = asyncio.create_task(source.__aenter__())
+    await asyncio.sleep(0.2)
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=2)  # aioimaplib's timeout: 10 s
+    assert done
+    assert task.cancelled()
+    server.close()
+
+
+@pytest.mark.parametrize(("refusals", "delivered"), [(1, 1), (99, 0)])
+async def test_refused_fetch_is_retried_a_few_times(
+    imap: tuple[MockImapServer, int],
+    monkeypatch: pytest.MonkeyPatch,
+    refusals: int,
+    delivered: int,
+) -> None:
+    import aioimaplib
+
+    server, port = imap
+    server.receive(_mock().Mail.create([USER], mail_from="a@example.com", subject="s", content="x"))
+    uid = aioimaplib.IMAP4.uid
+    fetches = 0
+
+    async def refusing(self: Any, command: str, *args: str) -> Any:
+        nonlocal fetches
+        if command == "fetch":
+            fetches += 1
+            if fetches <= refusals:
+                return aioimaplib.Response("NO", [b"[SERVERBUG] try again"])
+        return await uid(self, command, *args)
+
+    monkeypatch.setattr(aioimaplib.IMAP4, "uid", refusing)
+    async with EmailEventSource(_config(port)) as source:
+        source.config = source.config.model_copy(update={"check_interval": 0.05})
+        assert len(await _collect(source, 1, timeout=1)) == delivered
+    assert fetches == (2 if delivered else 3)
+
+
+async def test_failed_flagging_ends_the_batch(
+    imap: tuple[MockImapServer, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The connection may be unusable: the next email is fetched over a new one.
+    import aioimaplib
+
+    server, port = imap
+    for subject in ("first", "second"):
+        server.receive(
+            _mock().Mail.create([USER], mail_from="a@example.com", subject=subject, content="x")
+        )
+    uid = aioimaplib.IMAP4.uid
+    clients: list[object] = []
+
+    async def no_store(self: Any, command: str, *args: str) -> Any:
+        if command == "store":
+            raise aioimaplib.CommandTimeout(None)
+        clients.append(self)
+        return await uid(self, command, *args)
+
+    monkeypatch.setattr(aioimaplib.IMAP4, "uid", no_store)
+    async with EmailEventSource(_config(port)) as source:
+        events = await _collect(source, 2, timeout=5)
+    assert [e.subject for e in events] == ["first", "second"]
+    assert clients[0] is not clients[1]
+
+
+@pytest.mark.parametrize(
+    ("folder", "sent"),
+    [
+        ("INBOX", "INBOX"),
+        ("[Gmail] All Mail", '"[Gmail] All Mail"'),  # the mock rejects slashes
+        ('"All Mail"', '"All Mail"'),
+    ],
+)
+async def test_folder_names_are_quoted_when_needed(
+    imap: tuple[MockImapServer, int], monkeypatch: pytest.MonkeyPatch, folder: str, sent: str
+) -> None:
+    _, port = imap
+    selected: list[str] = []
+    select = _mock().ImapProtocol.select
+
+    def record(self: Any, tag: str, *args: str) -> None:
+        selected.append(" ".join(args))
+        select(self, tag, *args)
+
+    monkeypatch.setattr(_mock().ImapProtocol, "select", record)
+    async with EmailEventSource(_config(port, folder=folder)):
+        pass
+    assert selected == [sent]
+
+
 async def _drain(source: EventSource) -> None:
     async for _ in source.events():
         pass
