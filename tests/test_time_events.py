@@ -1,11 +1,15 @@
 """Tests for time-based event source."""
 
 import asyncio
-from typing import TYPE_CHECKING
+from datetime import datetime, tzinfo
+import time
+from typing import TYPE_CHECKING, Any, override
+import zoneinfo
 
 import pytest
 
-from evented.timed_watcher import TimeEventSource
+from evented import timed_watcher
+from evented.timed_watcher import TimeEventSource, _SystemTimezone
 from evented_config import TimeEventConfig
 
 
@@ -69,8 +73,7 @@ async def test_timezone_handling():
     assert str(source._tz) == timezone_name
 
 
-def test_no_timezone_defaults_to_none():
-    """Test that missing timezone defaults to None."""
+def test_no_timezone_uses_the_system_one():
     config = TimeEventConfig(
         name="no_tz",
         schedule="0 0 * * *",
@@ -78,7 +81,8 @@ def test_no_timezone_defaults_to_none():
     )
 
     source = TimeEventSource(config)
-    assert source._tz is None
+    assert isinstance(source._tz, _SystemTimezone)
+    assert datetime.now(source._tz).utcoffset() == datetime.now().astimezone().utcoffset()
 
 
 @pytest.mark.asyncio
@@ -190,6 +194,98 @@ async def test_cancelling_the_event_iteration_propagates() -> None:
     async with TimeEventSource(config) as source:
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(_drain(source), 0.05)
+
+
+def _berlin() -> zoneinfo.ZoneInfo:
+    try:
+        return zoneinfo.ZoneInfo("Europe/Berlin")
+    except zoneinfo.ZoneInfoNotFoundError:
+        pytest.skip("Timezone data not available on this system")
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs time.tzset()")
+@pytest.mark.parametrize("schedule", ["0 9 * * *", "*/30 * * * *", "30 2 * * *"])
+@pytest.mark.parametrize("start", [datetime(2026, 3, 28, 10), datetime(2026, 10, 24, 10)])
+def test_system_timezone_follows_its_dst_rules(
+    monkeypatch: pytest.MonkeyPatch, schedule: str, start: datetime
+) -> None:
+    from croniter import croniter
+
+    berlin = _berlin()
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    time.tzset()
+    try:
+        runs = []
+        for tz in (berlin, _SystemTimezone()):
+            now, times = start.replace(tzinfo=tz), []
+            for _ in range(60):
+                now = croniter(schedule, now).get_next(datetime)
+                times.append(now.isoformat())
+            runs.append(times)
+        assert runs[0] == runs[1]
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+class _Clock:
+    """Replaces the clock of `timed_watcher`: waiting advances it."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, start: datetime) -> None:
+        clock = self
+        self.timestamp = start.timestamp()
+        self.wake_early = 0.0
+
+        class FakeDatetime(datetime):
+            @classmethod
+            @override
+            def now(cls, tz: tzinfo | None = None) -> Any:
+                return datetime.fromtimestamp(clock.timestamp, tz)
+
+        async def wait_for(awaitable: Any, timeout: float) -> None:
+            awaitable.close()
+            clock.timestamp += timeout - clock.wake_early
+            clock.wake_early = 0.0
+            raise TimeoutError
+
+        monkeypatch.setattr(timed_watcher, "datetime", FakeDatetime)
+        monkeypatch.setattr(timed_watcher.asyncio, "wait_for", wait_for)
+
+
+async def _fire_times(clock: _Clock, count: int, **kwargs: Any) -> list[str]:
+    berlin = _berlin()
+    config = TimeEventConfig(name="t", prompt="x", timezone="Europe/Berlin", **kwargs)
+    times: list[str] = []
+    async with TimeEventSource(config) as source:
+        async for _ in source.events():
+            times.append(datetime.fromtimestamp(clock.timestamp, berlin).strftime("%d. %H:%M:%S"))
+            if len(times) == count:
+                break
+    return times
+
+
+@pytest.mark.parametrize("skip_missed", [False, True])
+@pytest.mark.parametrize(
+    ("start", "expected"),
+    [
+        # An hour late (and skipped with skip_missed) before: the delay was the
+        # difference of the wall times.
+        (datetime(2026, 3, 28, 10), ["29. 09:00:00", "30. 09:00:00"]),
+        # An hour early, then again at 9:00.
+        (datetime(2026, 10, 24, 10), ["25. 09:00:00", "26. 09:00:00"]),
+    ],
+)
+async def test_fires_on_time_across_dst_changes(
+    monkeypatch: pytest.MonkeyPatch, start: datetime, expected: list[str], skip_missed: bool
+) -> None:
+    clock = _Clock(monkeypatch, start.replace(tzinfo=_berlin()))
+    assert await _fire_times(clock, 2, schedule="0 9 * * *", skip_missed=skip_missed) == expected
+
+
+async def test_waking_up_early_does_not_fire_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = _Clock(monkeypatch, datetime(2026, 6, 1, 8, tzinfo=_berlin()))
+    clock.wake_early = 0.01
+    assert await _fire_times(clock, 2, schedule="0 9 * * *") == ["01. 09:00:00", "02. 09:00:00"]
 
 
 async def _drain(source: EventSource) -> None:

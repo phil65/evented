@@ -84,7 +84,7 @@ and the weekly run the full one. Coverage only in the Linux 3.14 job.
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
 | IMAP4rev1 (via aioimaplib); messages parsed as RFC 5322 | https://www.rfc-editor.org/rfc/rfc3501 | IMAP4rev1 (RFC 3501) | `src/evented/email_watcher.py` | https://github.com/bamthomas/aioimaplib/releases |
-| Cron expressions (croniter syntax) | https://github.com/pallets-eco/croniter | unpinned (tracks latest croniter) | `src/evented/timed_watcher.py` | same URL |
+| Cron expressions (croniter syntax) | https://github.com/pallets-eco/croniter | croniter >= 8 (7.0 and 8.0 changed what some expressions mean) | `src/evented/timed_watcher.py` | same URL |
 | Webhook HMAC signature | https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries | GitHub scheme: `X-Hub-Signature-256: sha256=<hex>` (preferred), legacy `X-Hub-Signature: sha1=<hex>`, bare SHA-256 hex accepted; invalid -> HTTP 401 | `src/evented/webhook_watcher.py` (`_verify_signature`) | n/a |
 
 ## Pitfalls
@@ -108,7 +108,8 @@ and the weekly run the full one. Coverage only in the Linux 3.14 job.
 - Sources must let `CancelledError` propagate out of `events()` (don't catch it to end the
   generator): `EventManager.remove_source()` and callers' timeouts rely on it.
 - `FileWatchConfig.ignore_paths` are absolute path prefixes (watchfiles `DefaultFilter`), not
-  glob patterns. Without `extensions` and `ignore_paths` no filter is applied at all (not even
-  watchfiles' default ignores of `.git`, `__pycache__`, ...).
+  glob patterns. watchfiles' default ignores (`.git`, `__pycache__`, ...) always apply.
+- Schedules: croniter < 7 computes wrong times around DST changes, hence the `>=8` floor. Compute
+  delays from timestamps (`_seconds_between`), never by subtracting datetimes of one timezone.
 - uvicorn calls `sys.exit()` when it cannot bind; `WebhookEventSource._serve` turns that into
   `RuntimeError` (SystemExit in a task would stop the caller's event loop).
